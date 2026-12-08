@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taproot-qr"
+version = "0.1.0"
+description = "Store a QR code payload in a Taproot script-path envelope and recover it from the chain"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["qrcode[pil]>=7.4"]
+
+[project.optional-dependencies]
+image = ["opencv-python-headless>=4.8"]
+test = ["pytest>=7"]
+
+[project.scripts]
+taproot-qr = "taproot_qr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
