@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+# never commit keys or generated artifacts
+key*.json
+plan*.json
+*.png
+*.hex
