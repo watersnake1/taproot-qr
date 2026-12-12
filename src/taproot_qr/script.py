@@ -1,11 +1,11 @@
 """Tapscript construction/parsing and the taproot-qr data envelope.
 
-Leaf script layout (envelope version 1)::
+Leaf script layout::
 
     <32-byte x-only pubkey> OP_CHECKSIG
     OP_FALSE OP_IF
       "tqr"            # protocol tag
-      OP_1             # envelope version
+      OP_1 | OP_2      # envelope version: 1 = plaintext, 2 = encrypted (see ecies.py)
       <chunk 1>        # payload, split into pushes of <= 520 bytes
       <chunk 2>
       ...
@@ -35,7 +35,8 @@ OP_CHECKSIG = 0xAC
 MAX_PUSH = 520  # MAX_SCRIPT_ELEMENT_SIZE
 
 ENVELOPE_TAG = b"tqr"
-ENVELOPE_VERSION = 1
+ENVELOPE_PLAIN = 1
+ENVELOPE_ENCRYPTED = 2
 
 
 def push_data(data: bytes) -> bytes:
@@ -106,12 +107,14 @@ def iter_script(script: bytes) -> Iterator[Op]:
         i += size
 
 
-def build_envelope_script(pubkey: bytes, payload: bytes) -> bytes:
+def build_envelope_script(pubkey: bytes, payload: bytes, version: int = ENVELOPE_PLAIN) -> bytes:
+    if version not in (ENVELOPE_PLAIN, ENVELOPE_ENCRYPTED):
+        raise ValueError(f"unknown envelope version {version}")
     if len(pubkey) != 32:
         raise ValueError("pubkey must be a 32-byte x-only key")
     script = push_data(pubkey) + bytes([OP_CHECKSIG, OP_0, OP_IF])
     script += push_data(ENVELOPE_TAG)
-    script += push_data(bytes([ENVELOPE_VERSION]))
+    script += push_data(bytes([version]))
     for part in chunk(payload):
         script += push_data(part)
     script += bytes([OP_ENDIF])

@@ -19,6 +19,8 @@
 #                       (default: a new directory under $TMPDIR or /tmp)
 #   -e, --ecc LEVEL     QR error-correction level L, M, Q or H (default: M)
 #       --fee-rate N    sat/vB for the reveal (default: 2)
+#       --encrypt       encrypt the payload to a separate recipient key and
+#                       decrypt it with that key when extracting
 #       --keep-node     leave bitcoind running afterwards
 #   -h, --help          show this help
 #
@@ -36,6 +38,7 @@ OUT=""
 ECC="M"
 FEE_RATE="2"
 KEEP_NODE=0
+ENCRYPT=0
 EXTRA_SATS=10000      # sent on top of the minimum; it comes back as change
 WALLET="tqr-e2e"
 RPC_PORT="${RPC_PORT:-18643}"
@@ -52,6 +55,7 @@ while [ $# -gt 0 ]; do
         -e|--ecc)     ECC="${2:?--ecc needs a level}"; shift 2 ;;
         --fee-rate)   FEE_RATE="${2:?--fee-rate needs a number}"; shift 2 ;;
         --keep-node)  KEEP_NODE=1; shift ;;
+        --encrypt)    ENCRYPT=1; shift ;;
         -h|--help)    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)            die "unknown argument: $1 (see --help)" ;;
     esac
@@ -145,8 +149,20 @@ step "Generating the reveal key"
 tqr keygen -o "$OUT/key.json" >/dev/null 2>&1
 info "key" "$OUT/key.json"
 
+ENCRYPT_ARGS=()
+DECRYPT_ARGS=()
+if [ "$ENCRYPT" -eq 1 ]; then
+    step "Generating the recipient key"
+    tqr keygen -o "$OUT/recipient.json" >/dev/null 2>&1
+    # The sender only needs the recipient's public key.
+    jq '{pubkey}' "$OUT/recipient.json" > "$OUT/recipient.pub.json"
+    ENCRYPT_ARGS=(--encrypt-to "$OUT/recipient.pub.json")
+    DECRYPT_ARGS=(--decrypt-with "$OUT/recipient.json")
+    info "recipient" "$(jq -r .pubkey "$OUT/recipient.json")"
+fi
+
 step "Committing the payload"
-tqr commit --key "$OUT/key.json" "${PAYLOAD_ARGS[@]}" -n regtest --ecc "$ECC" \
+tqr commit --key "$OUT/key.json" "${PAYLOAD_ARGS[@]}" ${ENCRYPT_ARGS[@]+"${ENCRYPT_ARGS[@]}"} -n regtest --ecc "$ECC" \
     --fee-rate "$FEE_RATE" -o "$OUT/plan.json" --png "$OUT/preview.png" --json \
     > "$OUT/commit.json"
 COMMIT_ADDR="$(jq -r .address "$OUT/commit.json")"
@@ -198,7 +214,13 @@ info "confirmations" "$(cli getrawtransaction "$REVEAL_TXID" 1 | jq -r .confirma
 
 step "Reading the reveal back from the chain and extracting the QR code"
 cli getrawtransaction "$REVEAL_TXID" > "$OUT/reveal-from-chain.hex"
-tqr extract --tx-file "$OUT/reveal-from-chain.hex" --ecc "$ECC" \
+if [ "$ENCRYPT" -eq 1 ]; then
+    if tqr extract --tx-file "$OUT/reveal-from-chain.hex" --no-ascii >/dev/null 2>&1; then
+        die "encrypted envelope was readable without the recipient key"
+    fi
+    info "without key" "unreadable, as expected"
+fi
+tqr extract --tx-file "$OUT/reveal-from-chain.hex" ${DECRYPT_ARGS[@]+"${DECRYPT_ARGS[@]}"} --ecc "$ECC" \
     --png "$OUT/qr.png" --out "$OUT/payload.bin" --json > "$OUT/extract.json"
 
 if cmp -s "$OUT/original.bin" "$OUT/payload.bin"; then
@@ -208,7 +230,7 @@ else
 fi
 info "QR code" "$OUT/qr.png"
 echo
-tqr extract --tx-file "$OUT/reveal-from-chain.hex" --ecc "$ECC" 2>/dev/null
+tqr extract --tx-file "$OUT/reveal-from-chain.hex" ${DECRYPT_ARGS[@]+"${DECRYPT_ARGS[@]}"} --ecc "$ECC" 2>/dev/null
 
 step "Done"
 info "files" "$OUT"

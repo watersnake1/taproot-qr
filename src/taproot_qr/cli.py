@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import List, Optional
 
@@ -29,10 +30,12 @@ from .core import (
     read_key_file,
     write_key_file,
 )
+from . import ecies
+from .ecies import DecryptionError
 from .esplora import Esplora, EsploraError
 from .qr import ECC_LEVELS, decode_image, make_qr, save_png, to_ascii
 from .script import script_to_asm
-from .secp256k1 import generate_seckey, pubkey_xonly
+from .secp256k1 import generate_seckey, int_from_bytes, lift_x, pubkey_xonly
 from .tx import Tx
 
 
@@ -71,6 +74,23 @@ def _read_payload(args) -> bytes:
     return decode_image(args.image)
 
 
+def _read_pubkey_arg(value: str, flag: str) -> bytes:
+    """A 32-byte x-only pubkey given as hex, or a JSON file with a "pubkey"
+    field (a `keygen` file, or a copy holding only the pubkey)."""
+    try:
+        if os.path.isfile(value):
+            with open(value) as f:
+                key = bytes.fromhex(json.load(f)["pubkey"])
+        else:
+            key = bytes.fromhex(value)
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit(f"{flag} must be a 32-byte x-only pubkey in hex, "
+                         "or a JSON file with a \"pubkey\" field")
+    if len(key) != 32 or lift_x(int_from_bytes(key)) is None:
+        raise SystemExit(f"{flag}: not a valid 32-byte x-only public key")
+    return key
+
+
 def cmd_commit(args) -> int:
     network = get_network(args.network)
     if args.pubkey:
@@ -88,7 +108,8 @@ def cmd_commit(args) -> int:
     except ValueError as e:
         raise SystemExit(str(e))
 
-    plan = create_plan(pubkey, payload, network, args.ecc)
+    encrypt_to = _read_pubkey_arg(args.encrypt_to, "--encrypt-to") if args.encrypt_to else None
+    plan = create_plan(pubkey, payload, network, args.ecc, encrypt_to)
     plan.save(args.out)
     if args.png:
         save_png(qr, args.png)
@@ -99,6 +120,7 @@ def cmd_commit(args) -> int:
             "address": plan.address,
             "plan": args.out,
             "payload_size": plan.payload_size,
+            "encrypted_to": plan.encrypted_to,
             "qr_version": qr.version,
             "reveal_vsize": vsize,
             "min_funding_sats": min_funding(plan, args.fee_rate),
@@ -107,9 +129,11 @@ def cmd_commit(args) -> int:
         return 0
 
     print(f"payload:        {plan.payload_size} bytes (QR version {qr.version}, ECC {args.ecc})")
+    if plan.encrypted_to:
+        print(f"encrypted to:   {plan.encrypted_to} (+{ecies.OVERHEAD} bytes on-chain)")
     print(f"plan written:   {args.out}")
     if args.png:
-        print(f"QR preview:     {args.png}")
+        print(f"QR preview:     {args.png}" + ("  (plaintext: keep it private)" if plan.encrypted_to else ""))
     print(f"leaf script:    {script_to_asm(bytes.fromhex(plan.leaf_script))}")
     print(f"reveal size:    ~{vsize} vB")
     print()
@@ -246,11 +270,26 @@ def cmd_extract(args) -> int:
         found = [f for f in found if f.input_index == args.index]
         if not found:
             raise SystemExit(f"no envelope in input {args.index}")
-    elif len(found) > 1:
-        eprint(f"{len(found)} envelopes found; using input {found[0].input_index} "
-               f"(choose with --index)")
-    item = found[0]
-    payload = item.envelope.payload
+
+    seckey = read_key_file(args.decrypt_with) if args.decrypt_with else None
+    readable = []  # (Found, plaintext) for every envelope we can open
+    for f in found:
+        try:
+            readable.append((f, f.payload(seckey)))
+        except DecryptionError:
+            pass
+        except ValueError as e:
+            eprint(f"input {f.input_index}: {e}")
+    if not readable:
+        if any(f.encrypted for f in found):
+            if seckey is None:
+                raise SystemExit("the envelope is encrypted; pass the recipient's key with --decrypt-with")
+            raise SystemExit("the envelope is encrypted to a different key")
+        raise SystemExit(f"no readable taproot-qr envelope in {tx.txid}")
+    if len(readable) > 1:
+        eprint(f"{len(readable)} readable envelopes; using input {readable[0][0].input_index} "
+               "(choose with --index)")
+    item, payload = readable[0]
 
     if args.out:
         with open(args.out, "wb") as f:
@@ -273,6 +312,7 @@ def cmd_extract(args) -> int:
             "txid": tx.txid,
             "input_index": item.input_index,
             "envelope_version": item.envelope.version,
+            "encrypted": item.encrypted,
             "payload_size": len(payload),
             "payload_hex": payload.hex(),
             "payload_text": text,
@@ -282,7 +322,7 @@ def cmd_extract(args) -> int:
         return 0
 
     eprint(f"tx {tx.txid}, input {item.input_index}: {len(payload)}-byte payload "
-           f"(envelope v{item.envelope.version})")
+           f"(envelope v{item.envelope.version}{', decrypted' if item.encrypted else ''})")
     if args.png and qr is not None:
         eprint(f"QR code written to {args.png}")
     if args.out:
@@ -318,6 +358,9 @@ def build_parser() -> argparse.ArgumentParser:
     who = c.add_mutually_exclusive_group(required=True)
     who.add_argument("--key", help="key file from `keygen`")
     who.add_argument("--pubkey", help="32-byte x-only pubkey in hex (key stays elsewhere)")
+    c.add_argument("--encrypt-to", metavar="PUBKEY",
+                   help="encrypt the payload to this x-only pubkey (hex, or a JSON file with a "
+                        "\"pubkey\" field); only its holder can read it with extract --decrypt-with")
     c.add_argument("-n", "--network", default="mainnet", help="mainnet, testnet, testnet4, signet, regtest")
     c.add_argument("--ecc", default="M", choices=ECC_LEVELS, help="QR error-correction level (default M)")
     c.add_argument("--fee-rate", type=float, default=2.0, help="sat/vB used for the funding estimate")
@@ -347,6 +390,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("-n", "--network", default="mainnet", help="network for --txid lookups")
     x.add_argument("--esplora", help="Esplora API base URL")
     x.add_argument("--index", type=int, help="input index to read (if several envelopes)")
+    x.add_argument("--decrypt-with", metavar="KEYFILE",
+                   help="recipient key file (from keygen) to open an encrypted envelope")
     x.add_argument("--ecc", default="M", choices=ECC_LEVELS, help="QR error-correction level for rendering")
     x.add_argument("--png", help="write the regenerated QR code as PNG")
     x.add_argument("--out", help="write the raw payload bytes to this file")

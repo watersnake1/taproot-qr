@@ -10,7 +10,8 @@ from dataclasses import asdict, dataclass
 from typing import List, Optional, Tuple
 
 from .address import Network, get_network, p2tr_address
-from .script import Envelope, build_envelope_script, find_envelopes
+from . import ecies
+from .script import ENVELOPE_ENCRYPTED, ENVELOPE_PLAIN, Envelope, build_envelope_script, find_envelopes
 from .secp256k1 import pubkey_xonly, schnorr_sign, schnorr_verify
 from .taproot import LEAF_VERSION_TAPSCRIPT, NUMS_INTERNAL_KEY, SingleLeafTree, tapleaf_hash
 from .tx import SIGHASH_DEFAULT, Tx, TxIn, TxOut, taproot_sighash
@@ -55,6 +56,7 @@ class Plan:
     payload_sha256: str
     ecc: str
     format: str = PLAN_FORMAT
+    encrypted_to: Optional[str] = None  # recipient x-only pubkey, if encrypted
 
     @property
     def tree(self) -> SingleLeafTree:
@@ -81,8 +83,20 @@ class Plan:
         return plan
 
 
-def create_plan(pubkey: bytes, payload: bytes, network: Network, ecc: str = "M") -> Plan:
-    script = build_envelope_script(pubkey, payload)
+def create_plan(
+    pubkey: bytes,
+    payload: bytes,
+    network: Network,
+    ecc: str = "M",
+    encrypt_to: Optional[bytes] = None,
+) -> Plan:
+    """Build the plan. With ``encrypt_to``, the payload is sealed to that
+    x-only pubkey (envelope v2); ``payload_size``/``payload_sha256`` still
+    describe the plaintext."""
+    if encrypt_to is not None:
+        script = build_envelope_script(pubkey, ecies.encrypt(encrypt_to, payload), ENVELOPE_ENCRYPTED)
+    else:
+        script = build_envelope_script(pubkey, payload, ENVELOPE_PLAIN)
     tree = SingleLeafTree(NUMS_INTERNAL_KEY, script)
     return Plan(
         network=network.name,
@@ -96,6 +110,7 @@ def create_plan(pubkey: bytes, payload: bytes, network: Network, ecc: str = "M")
         payload_size=len(payload),
         payload_sha256=hashlib.sha256(payload).hexdigest(),
         ecc=ecc,
+        encrypted_to=encrypt_to.hex() if encrypt_to is not None else None,
     )
 
 
@@ -180,6 +195,21 @@ def build_reveal(
 class Found:
     input_index: int
     envelope: Envelope
+
+    @property
+    def encrypted(self) -> bool:
+        return self.envelope.version == ENVELOPE_ENCRYPTED
+
+    def payload(self, seckey: Optional[bytes] = None) -> bytes:
+        """Plaintext payload. Encrypted envelopes need the recipient's key
+        and raise ecies.DecryptionError if it is the wrong one."""
+        if self.envelope.version == ENVELOPE_PLAIN:
+            return self.envelope.payload
+        if not self.encrypted:
+            raise ValueError(f"unsupported envelope version {self.envelope.version}")
+        if seckey is None:
+            raise ecies.DecryptionError("envelope is encrypted; a recipient key is required")
+        return ecies.decrypt(seckey, self.envelope.payload)
 
 
 def tapscript_from_witness(witness: List[bytes]) -> Optional[Tuple[bytes, bytes]]:
